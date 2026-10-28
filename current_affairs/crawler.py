@@ -311,32 +311,50 @@ def clean_scraped_text(text: str) -> str:
 
 def _is_blocked_response(text: str) -> bool:
     """Detect if fetched content is an error or Cloudflare/WAF block page."""
+    if not text or len(text.strip()) < 300:
+        return True
+
     lowered = text.lower()
-    block_indicators = [
+
+    # Definitive block markers that indicate an error/block splash page regardless of length
+    definitive_block_markers = [
         "403 forbidden",
         "http 403",
-        "access denied",
-        "request blocked",
-        "attention required",
-        "security check",
-        "automated access",
-        "cloudflare",
-        "cloudflare waf",
-        "aws waf",
-        "waf protection",
-        "waf block",
-        "web application firewall",
-        "access has been restricted",
-        "this page could not be loaded",
-        "page not found",
-        "404 not found",
+        "attention required! | cloudflare",
+        "access denied - cloudflare",
+        "error 1020: access denied",
+        "error 1015: you are being rate limited",
+        "cloudflare ray id:",
+        "why have i been blocked?",
+        "sorry, you have been blocked",
+        "this website is using a security service to protect itself",
+        "please enable cookies and reload the page",
+        "verify you are human",
     ]
-    if any(indicator in lowered for indicator in block_indicators):
+    if any(m in lowered for m in definitive_block_markers):
         return True
-    if re.search(r'\bwaf\b', lowered) and any(w in lowered for w in ['firewall', 'blocked', 'security', 'protection', 'rules']):
-        return True
-    if len(text.strip()) < 300:
-        return True
+
+    # For shorter pages (< 1500 chars), check for typical generic block/error phrases
+    # (avoid false positives on long news articles discussing cybersecurity, firewalls, Cloudflare, etc.)
+    if len(text.strip()) < 1500:
+        short_indicators = [
+            "access denied",
+            "request blocked",
+            "security check",
+            "automated access",
+            "waf protection",
+            "waf block",
+            "web application firewall",
+            "access has been restricted",
+            "this page could not be loaded",
+            "page not found",
+            "404 not found",
+        ]
+        if any(indicator in lowered for indicator in short_indicators):
+            return True
+        if re.search(r'\bwaf\b', lowered) and any(w in lowered for w in ['firewall', 'blocked', 'security', 'protection', 'rules']):
+            return True
+
     return False
 
 

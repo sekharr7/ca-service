@@ -247,6 +247,45 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "rate limit" in msg or "too many requests" in msg
 
 
+def _is_retryable_image_error(exc: Exception) -> bool:
+    """Check if exception represents a transient/retryable error (429, timeout, connection drop, 5xx)."""
+    if _is_rate_limit_error(exc):
+        return True
+
+    try:
+        from openai import APITimeoutError, APIConnectionError, InternalServerError
+        if isinstance(exc, (APITimeoutError, APIConnectionError, InternalServerError)):
+            return True
+    except ImportError:
+        pass
+
+    status = getattr(exc, "status_code", None)
+    if status in (408, 500, 502, 503, 504):
+        return True
+
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) in (408, 500, 502, 503, 504):
+        return True
+
+    msg = str(exc).lower()
+    transient_indicators = [
+        "timed out",
+        "timeout",
+        "connection error",
+        "connection reset",
+        "connection refused",
+        "connection broken",
+        "server disconnected",
+        "remoteprotocolerror",
+        "readtimeouterror",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "internal server error",
+    ]
+    return any(ind in msg for ind in transient_indicators)
+
+
 def _get_retry_delay(exc: Exception, attempt: int) -> float:
     """
     Extract Retry-After header or compute exponential backoff with full jitter.
@@ -340,12 +379,13 @@ def generate_and_save_image(article_id: int, topic: str, summary: str) -> str:
                 gen_duration = round(time.time() - t_gen, 2)
                 break
             except Exception as e:
-                if _is_rate_limit_error(e) and attempt < IMAGE_MAX_RETRIES:
+                if _is_retryable_image_error(e) and attempt < IMAGE_MAX_RETRIES:
                     retries_attempted += 1
                     delay = _get_retry_delay(e, attempt)
+                    err_type = "429 RATE LIMIT" if _is_rate_limit_error(e) else "TRANSIENT/TIMEOUT"
                     image_tracker.record_retry(article_id, attempt, delay)
                     print(
-                        f"[IMAGE] [429 RATE LIMIT] Article {article_id}: Azure OpenAI rate limited (429). "
+                        f"[IMAGE] [{err_type}] Article {article_id}: {e}. "
                         f"Retrying in {delay:.1f}s (retry {retries_attempted}/{IMAGE_MAX_RETRIES})...",
                         flush=True,
                     )
