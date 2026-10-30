@@ -70,7 +70,7 @@ AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-pre
 
 # Request Timeouts & Retries
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "60.0"))
-IMAGE_TIMEOUT = float(os.getenv("IMAGE_TIMEOUT", "120.0"))
+IMAGE_TIMEOUT = float(os.getenv("IMAGE_TIMEOUT", "65.0"))
 TAXONOMY_TIMEOUT = float(os.getenv("TAXONOMY_TIMEOUT", "30.0"))
 DEFAULT_MAX_RETRIES = int(os.getenv("DEFAULT_MAX_RETRIES", "2"))
 AZURE_IMAGE_SIZE = os.getenv("AZURE_IMAGE_SIZE", "1536x1024")

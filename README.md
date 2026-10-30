@@ -27,6 +27,7 @@ yooki/
 ├── load_to_pilot_db.py                # Database migration & promotion script (mntor_dev -> pilot_db)
 ├── pyproject.toml                     # Dependency definitions (managed via uv)
 ├── .env                               # Centralized credentials, model deployments, and system settings
+├── change_history.md                  # Comprehensive changelog of architecture & pipeline updates
 └── README.md                          # Architectural & operational documentation
 ```
 
@@ -36,69 +37,69 @@ yooki/
 
 ```mermaid
 flowchart TD
-    A[Input: ca_lists.xlsx] --> B[Batch Reader & Job Init\nexcel_processor.py]
-    B --> C{Pre-Screening}
+    A["Input: ca_lists.xlsx"] --> B["Upfront Pre-Screening Pass (excel_processor.py)"]
+    B --> C{"Check Link Validity & Deduplication"}
     
-    C -->|Unsupported URL / Media / E-paper| D[Mark Failed in Audit Log]
-    C -->|Duplicate URL in DB| E[Skip Row & Log Duplicate\n< 1 sec]
-    C -->|Valid New Link| F[Content Extraction Engine\ncrawler.py]
+    C -->|Unsupported URL / Media / E-paper| D["Mark Failed in Audit Log"]
+    C -->|Duplicate URL in DB (Single Batch Query)| E["Skip Row & Log Duplicate (< 10ms)"]
+    C -->|Valid Actionable Link| F["Content Extraction Engine (crawler.py)"]
     
-    subgraph Extraction_Tier [Extraction & Sanitization Tier]
-        F --> G{Network-Level Bypass?}
-        G -->|Times of India| H[Direct JSON-LD\nHTTP Parser]
-        G -->|The Hindu| I[Direct Server HTML\nPre-Paywall Parser]
-        G -->|PIB| J[Direct ASPX / Form\nHTTP Parser]
-        G -->|All Other Domains| K[Headless Chromium\nCrawl4AI + Anti-Bot]
+    subgraph Extraction_Tier ["Extraction & Sanitization Tier"]
+        F --> G{"Direct HTTP Bypass Available?"}
+        G -->|Times of India| H["Direct JSON-LD HTTP Parser"]
+        G -->|The Hindu| I["Direct Server HTML Pre-Paywall Parser"]
+        G -->|PIB| J["Direct ASPX / Form HTTP Parser"]
+        G -->|All Other Domains| K["Headless Chromium (Crawl4AI + Anti-Bot)"]
         
-        K -->|Headless Blocked / Failed| L[Generic Wayback Machine\nArchive Cache Fallback]
+        K -->|Headless Blocked / Failed| L["Generic Wayback Machine Archive Fallback"]
         
-        H --> M[Raw Extracted Text]
+        H --> M["Raw Extracted Text"]
         I --> M
         J --> M
         K --> M
         L --> M
         
-        M --> N[Universal Text Sanitizer\nclean_scraped_text]
-        N -->|Strip AI Disclaimers, App Promos,\nBoilerplate & Copyrights| O[Cleaned Universal Text]
+        M --> N["Universal Text Sanitizer (clean_scraped_text)"]
+        N -->|Strip AI Disclaimers, Boilerplate & Ads| O["Cleaned Universal Text"]
         
-        O --> P{Gate: Body >= 300 chars\n& No Compound WAF Block?}
-        P -->|No| Q[Fail Closed\nAbort Row: No Hallucination]
+        O --> P{"Gate: Body >= 300 chars & No WAF Block?"}
+        P -->|No| Q["Fail Closed: Abort Row (No Hallucination)"]
     end
     
-    P -->|Yes| R[UPSC Synthesis Engine\nsynthesizer.py]
+    P -->|Yes| R["UPSC Synthesis Engine (synthesizer.py)"]
     
-    subgraph Synthesis_Tier [Synthesis & Classification Tier]
-        R --> S{Provider Router}
-        S -->|Primary| T[Azure OpenAI gpt-6-luna\nStrict English Constraint]
-        S -->|Fallback| U[Perplexity AI sonar-pro\nsonar-reasoning]
+    subgraph Synthesis_Tier ["Synthesis & Classification Tier"]
+        R --> S{"Provider Router"}
+        S -->|Primary| T["Azure OpenAI gpt-6-luna (asyncio.to_thread)"]
+        S -->|Fallback| U["Perplexity AI (sonar-pro / sonar-reasoning)"]
         
-        T --> V[Markdown Section Splitter\nTitle, Subtitle, Highlights, Keywords]
+        T --> V["Markdown Section Splitter (Title, Subtitle, Notes, Keywords)"]
         U --> V
         
-        V --> W{Validation Gate\nvalidator.py}
-        W -->|Dummy / Error Marker / Short| X[Reject Row]
-        W -->|Pass| Y{Taxonomy Missing\nTheme / Topic / Subtopic?}
-        Y -->|Yes| Z[gpt-6-luna Classifier\nagainst DB Taxonomy]
-        Y -->|No| AA[Retain File Taxonomy]
-        Z --> AB[Write Taxonomy to Excel & Memory]
+        V --> W{"Validation Gate (validator.py)"}
+        W -->|Dummy / Error Marker / Short| X["Reject Row"]
+        W -->|Pass| Y{"Taxonomy Missing: Topic / Subtopic?"}
+        Y -->|Yes| Z["gpt-6-luna Classifier (asyncio.to_thread)"]
+        Y -->|No| AA["Retain File Taxonomy"]
+        Z --> AB["Write Taxonomy to Excel & Memory"]
         AA --> AB
     end
     
-    AB --> AC[Database Persistence\nInsert mntor_dev records]
+    AB --> AC["Database Persistence: Insert mntor_dev Records"]
     
-    subgraph Async_Infographic_Tier [Concurrent Infographic Tier]
-        AC --> AD[Dispatch Async Background Task\nimage_generator.py]
-        AD --> AE[Azure OpenAI gpt-image-2.5-flare\nEditorial Infographic]
-        AE --> AF[Save Local JPG & Upload\nAzure Blob Storage thumbnail/id.jpg]
-        AF --> AG[Update mtr_ca_images_edk]
+    subgraph Async_Infographic_Tier ["Concurrent Infographic Tier (Max Concurrency: 3)"]
+        AC --> AD["Dispatch Immediately to ThreadPoolExecutor"]
+        AD --> AE["Azure OpenAI gpt-image-2.5-flare (Timeout: 65s)"]
+        AE --> AF["Save Local JPG & Upload Azure Blob Storage"]
+        AF --> AG["Update mtr_ca_images_edk"]
     end
     
-    AC --> AH[Immediate Next Row Ingestion\nZero Idle Wait]
+    AC --> AH["Next Row Ingestion (Zero Starvation)"]
     AH --> B
     
-    subgraph Promotion_Tier [Database Promotion Tier]
-        AI[Dev DB: mntor_dev] --> AJ[Quality Audit & Regex Check\nverify_dev_records]
-        AJ -->|Pass| AK[Promote to pilot_db / Prod\nPreserving Exact IDs]
+    subgraph Promotion_Tier ["Database Promotion Tier"]
+        AI["Dev DB: mntor_dev"] --> AJ["Quality Audit & Regex Check (verify_dev_records)"]
+        AJ -->|Pass| AK["Promote to pilot_db / Prod (Exact IDs Preserved)"]
     end
 ```
 
@@ -108,8 +109,11 @@ flowchart TD
 
 ### 1. Ingestion & Pre-Screening (`excel_processor.py`, `ca_local_main.py`)
 - **Excel Ingestion**: Loads `.xlsx` spreadsheets, dynamically maps columns (`article_url`, `theme`, `topic`, `subtopic`, `date`), and creates a unique tracking job in `mtr_ca_bulk_jobs`.
-- **Pre-Crawl Duplicate Guard**: Queries `mtr_current_affairs_edk` by canonicalized URL. If already present, skips processing in **< 1s** and records the existing article ID.
-- **Unsupported Link Filter**: Detects non-article links (e-paper viewers, video files, direct PDFs, audio streams) and halts early to prevent wasted browser overhead.
+- **Upfront Pre-Screening Pass**: Inspects all rows in memory before starting the browser or allocating crawler resources:
+  - Validates URL syntax, catches missing dates, and filters unsupported links (e-paper viewers, binary media, PDFs, audio streams).
+  - Performs a **single batched SQL query** (`WHERE source IN (...)`) against `mntor_dev.mtr_current_affairs_edk` to identify all duplicate articles in ~10ms.
+  - If all rows are duplicates or invalid, the pipeline marks and logs them immediately and exits in **< 2s**, completely skipping headless browser launch.
+- **Selective Crawler Startup**: Launches `AsyncWebCrawler` (Chromium) only when at least one actionable, unextracted article exists.
 
 ### 2. Web Crawling & Universal Sanitization (`crawler.py`)
 - **Targeted Network-Level Bypasses**:
@@ -135,6 +139,8 @@ flowchart TD
 - **Dual-Provider Architecture**:
   - **Primary**: Azure OpenAI **`gpt-6-luna`** for consistent, fast synthesis.
   - **Fallback**: Perplexity AI **`sonar-pro`** (with automatic fallback to `sonar-reasoning`).
+- **Non-Blocking Thread Execution**:
+  - Offloaded via `asyncio.to_thread(generate_content, ...)` so synchronous LLM network calls do not block the Python asyncio event loop or starve concurrent background image tasks.
 - **Critical Language Constraint**:
   - Enforces `CRITICAL LANGUAGE CONSTRAINT: All generated outputs must strictly and exclusively be in English.` in the system prompt. Even if source text contains vernacular snippets, output notes are 100% English.
 - **Strict UPSC Formatting**:
@@ -143,16 +149,21 @@ flowchart TD
   - Structured sections: *Key Takeaways*, *Historical Context & Relevant Data*, *Analysis & Implications*, *Way Forward*, and *Keywords*.
 - **Resilient Markdown Section Splitter**:
   - Isolates Title, Subtitle (15–20 word summary), Highlights, and Keywords cleanly regardless of markdown header styling.
+  - Skips bare section label headers (e.g., `##### Description`) and extracts subsequent description text directly with bullet-point fallback.
 
 ### 4. Syllabus Taxonomy Classification (`classifier.py`)
 - Dynamically queries syllabus taxonomies from `mtr_subjects`, `mtr_topics`, and `mtr_subtopics`.
-- When `theme_topic` or `theme_subtopic` is missing, sends synthesized metadata (title, subtitle, keywords) to **`gpt-6-luna`** to map the content to the official UPSC syllabus tree.
+- When `theme_topic` or `theme_subtopic` is missing, sends synthesized metadata (title, subtitle, keywords) to **`gpt-6-luna`** (run via `asyncio.to_thread`) to map the content to the official UPSC syllabus tree.
 - Automatically writes back resolved classifications into the source Excel spreadsheet.
 
 ### 5. Asynchronous Infographic Generation (`image_generator.py`)
-- **Parallel Non-Blocking Execution with Concurrency Throttling**: Once an article's notes and database records are staged (~8s), image generation is dispatched to a background queue governed by an `asyncio.Semaphore(1)`. This serializes requests to Azure OpenAI, completely preventing HTTP 429 rate-limit backoffs (which previously inflated elapsed times to 160+s).
+- **Immediate Worker Thread Pool (Concurrency = 3)**:
+  - Backed by a dedicated `ThreadPoolExecutor(max_workers=3, thread_name_prefix="ca_img_worker")`.
+  - As soon as Article 1 is written to the database, image generation starts **immediately** in a background worker thread. Subsequent articles dispatch concurrently up to max concurrency of 3 without blocking the scraping/synthesis of later rows.
+- **Fast-Failure Timeout & Exponential Backoff**:
+  - Configured with `IMAGE_TIMEOUT=65.0s`. Stalled Azure connections fail fast and recover via exponential backoff with full jitter across HTTP 429, timeouts, and 5xx errors.
 - **Landscape Editorial Infographic**: Retains standard **`1536x1024`** landscape format (`AZURE_IMAGE_SIZE`) matching the card banners in the student UI without cropping top/bottom text or diagrams.
-- **Detailed Sub-Step Telemetry**: Logs granular timing: AI generation, local JPEG optimization, and Azure Blob Storage upload.
+- **Detailed Sub-Step Telemetry**: Logs granular timing (AI generation, local JPEG optimization, Azure Blob Storage upload) and exports CSV/JSON metrics (`image_generation_log_*.csv`, `image_metrics_latest.json`).
 
 ### 6. Relational Persistence & Promotion (`database.py`, `load_to_pilot_db.py`)
 - **Granular Timing Audit Logging**: Emits real-time link-by-link execution details to `logs/ca_status_log_<timestamp>.csv` (mirrored to `ca_status_log_latest.csv`) including individual step timing columns: `scrape_sec`, `synthesis_sec`, `taxonomy_sec`, `db_sec`, and `total_sec`.

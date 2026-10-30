@@ -260,26 +260,50 @@ def split_markdown_sections(md: str) -> Tuple[str, str, str, str]:
     p_lines = [l.strip() for l in preamble.splitlines() if l.strip()]
     title = ""
     subtitle = ""
+
+    label_prefix_pattern = re.compile(
+        r'^(?:\[?\b(?:topic(?:\s+name)?|title|description(?:\s+in\s+[^\]:]+)?|subtitle|summary|overview)\b\]?)\s*:?\s*',
+        re.IGNORECASE
+    )
+
     for line in p_lines:
         clean_line = re.sub(r'^#####\s*', '', line).strip()
         clean_line = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', clean_line).strip()
         clean_line = clean_line.replace('*', '').strip()
+
+        # If line contains only a label/header indicator (e.g., 'Description', '[Topic Name]'), skip to content
+        stripped_line = label_prefix_pattern.sub('', clean_line).strip()
+        if not stripped_line:
+            continue
+
         if not title:
-            title = clean_line
+            title = stripped_line
         elif not subtitle:
-            subtitle = clean_line
-            break
+            # Avoid assigning another label or very short header as subtitle
+            if len(stripped_line) >= 20:
+                subtitle = stripped_line
+                break
+            # If line is too short, keep searching preamble lines
 
     if subtitle.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward')):
         subtitle = ""
 
-    # If subtitle is still empty, fallback: derive from first takeaway in body
-    if not subtitle and body:
+    # If subtitle is still empty or too short, search remaining preamble lines or fallback to first takeaway in body
+    if not subtitle or len(subtitle) < 20:
+        for line in p_lines:
+            cand = re.sub(r'^#####\s*', '', line).strip()
+            cand = label_prefix_pattern.sub('', cand).strip()
+            cand = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', cand).strip()
+            if cand and cand != title and len(cand) >= 20 and not cand.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward', '<span')):
+                subtitle = cand
+                break
+
+    if (not subtitle or len(subtitle) < 20) and body:
         first_bullet = re.search(r'[-*]\s+(.*)', body)
         if first_bullet:
             candidate = first_bullet.group(1).replace('*', '').strip()
             candidate = candidate.split('.')[0].strip()
-            if len(candidate) > 20:
+            if len(candidate) >= 20:
                 subtitle = candidate
 
     title = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', title).strip()

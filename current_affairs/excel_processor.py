@@ -125,279 +125,301 @@ async def process_excel_file(
     skipped_count = 0
     image_tracker.reset()
     pending_image_tasks = []
-    image_semaphore = asyncio.Semaphore(IMAGE_CONCURRENCY)
-    print(f"[IMAGE] Configured image generation pool with concurrency={IMAGE_CONCURRENCY}", flush=True)
+    image_executor = ThreadPoolExecutor(max_workers=IMAGE_CONCURRENCY, thread_name_prefix="ca_img_worker")
+#     print(f"[IMAGE] Configured image worker thread pool with max_concurrency={IMAGE_CONCURRENCY}", flush=True)
+
+    # -------------------------------------------------------------
+    # Upfront Pre-screening: Validate links & deduplicate in 1 batch query
+    # -------------------------------------------------------------
+    candidates = []
+    for row_num in range(2, total_rows + 1):
+        if row_num < start_row + 1:
+            continue
+
+        row_cells = [cell.value for cell in ws[row_num]]
+        # Ignore entirely empty trailing rows
+        if not any(c is not None and str(c).strip() != "" for c in row_cells):
+            continue
+
+        url_raw = row_cells[col_url] if col_url is not None and col_url < len(row_cells) else None
+        date_raw = row_cells[col_date] if col_date is not None and col_date < len(row_cells) else None
+        theme_val = str(row_cells[col_theme]).strip() if col_theme is not None and col_theme < len(row_cells) and row_cells[col_theme] else "General"
+        topic_val = str(row_cells[col_topic]).strip() if col_topic is not None and col_topic < len(row_cells) and row_cells[col_topic] else None
+        subtopic_val = str(row_cells[col_subtopic]).strip() if col_subtopic is not None and col_subtopic < len(row_cells) and row_cells[col_subtopic] else None
+        url = str(url_raw).strip() if url_raw is not None else ""
+
+        candidates.append({
+            "row_num": row_num,
+            "url_raw": url_raw,
+            "url": url,
+            "url_clean": preprocess_url(url) if url and url.startswith("http") else "",
+            "date_raw": date_raw,
+            "theme_val": theme_val,
+            "topic_val": topic_val,
+            "subtopic_val": subtopic_val,
+            "status": None,
+            "failure_category": None,
+            "failure_reason": None,
+            "error_details": None,
+        })
+
+    # Validate URL structure and unsupported link types upfront
+    valid_urls_to_check = set()
+    for cand in candidates:
+        url = cand["url"]
+        if not url or not url.startswith("http"):
+            cand["status"] = "FAILURE"
+            cand["failure_category"] = "INVALID_LINK"
+            cand["failure_reason"] = "Link incorrect: URL is missing or not a valid http/https link"
+            cand["error_details"] = f"Raw cell value: {repr(cand['url_raw'])}"
+            continue
+
+        unsupported_reason = check_unsupported_url(url)
+        if unsupported_reason:
+            cand["status"] = "FAILURE"
+            cand["failure_category"] = "UNSUPPORTED_URL_TYPE"
+            cand["failure_reason"] = f"URL cannot be processed: {unsupported_reason}"
+            cand["error_details"] = unsupported_reason
+            continue
+
+        if cand["date_raw"] is None or str(cand["date_raw"]).strip() == "":
+            cand["status"] = "FAILURE"
+            cand["failure_category"] = "MISSING_DATE"
+            cand["failure_reason"] = f"Date missing in row {cand['row_num']}: ca_created_date must be provided in the file"
+            cand["error_details"] = "ca_created_date cell is empty"
+            continue
+
+        valid_urls_to_check.add(url)
+        if cand["url_clean"]:
+            valid_urls_to_check.add(cand["url_clean"])
+
+    # Batch-query database for existing URLs in a single query
+    existing_by_url = {}
+    if valid_urls_to_check:
+        url_list = list(valid_urls_to_check)
+        for i in range(0, len(url_list), 500):
+            chunk = url_list[i : i + 500]
+            existing_records = db.query(CurrentAffair.id, CurrentAffair.source, CurrentAffair.topic).filter(
+                CurrentAffair.source.in_(chunk)
+            ).all()
+            for r in existing_records:
+                existing_by_url[r.source] = r
+
+    for cand in candidates:
+        if cand["status"] is not None:
+            continue
+        match = existing_by_url.get(cand["url"]) or (existing_by_url.get(cand["url_clean"]) if cand["url_clean"] else None)
+        if match:
+            cand["status"] = "SKIPPED"
+            cand["failure_category"] = "DUPLICATE"
+            cand["failure_reason"] = f"Duplicate (id={match.id})"
+            cand["article_id"] = match.id
+            cand["existing_topic"] = match.topic or ""
+        else:
+            cand["status"] = "ACTIONABLE"
+
+    actionable_candidates = []
+    for cand in candidates:
+        row_num = cand["row_num"]
+        url = cand["url"]
+        date_raw = cand["date_raw"]
+        theme_val = cand["theme_val"]
+        topic_val = cand["topic_val"]
+
+        if cand["status"] == "ACTIONABLE":
+            actionable_candidates.append(cand)
+        elif cand["status"] == "SKIPPED":
+            skipped_count += 1
+            processed_count += 1
+            print(f"[{processed_count}] Row {row_num} ({url}): [SKIPPED] {cand['failure_reason']}", flush=True)
+            job_details.append({
+                "row": row_num,
+                "url": url,
+                "reason": cand["failure_reason"],
+                "status": "skipped",
+            })
+            log_writer.writerow({
+                "row_num": row_num,
+                "status": "SKIPPED",
+                "url": url,
+                "date": str(date_raw) if date_raw else "",
+                "theme": theme_val,
+                "topic": cand.get("existing_topic") or topic_val or "",
+                "article_id": cand.get("article_id", ""),
+                "failure_category": cand["failure_category"],
+                "failure_reason": cand["failure_reason"],
+                "scrape_sec": "",
+                "synthesis_sec": "",
+                "taxonomy_sec": "",
+                "db_sec": "",
+                "total_sec": "",
+                "error_details": cand.get("error_details", "") or "",
+                "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            log_file.flush()
+        else:  # FAILURE
+            failed_count += 1
+            processed_count += 1
+            print(f"[{processed_count}] Row {row_num}: [FAILED] [{cand['failure_category']}] {cand['failure_reason']}", flush=True)
+            job_details.append({
+                "row": row_num,
+                "url": url,
+                "status": "failed",
+                "reason": cand["failure_reason"],
+            })
+            log_writer.writerow({
+                "row_num": row_num,
+                "status": "FAILURE",
+                "url": url,
+                "date": str(date_raw) if date_raw else "",
+                "theme": theme_val,
+                "topic": topic_val or "",
+                "article_id": "",
+                "failure_category": cand["failure_category"],
+                "failure_reason": cand["failure_reason"],
+                "scrape_sec": "",
+                "synthesis_sec": "",
+                "taxonomy_sec": "",
+                "db_sec": "",
+                "total_sec": "",
+                "error_details": cand.get("error_details", "") or "",
+                "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            log_file.flush()
+
+    if limit is not None:
+        actionable_candidates = actionable_candidates[:limit]
+
+    print(
+        f"\n[PRE-SCREEN] Total inspected: {len(candidates)} | "
+        f"Actionable: {len(actionable_candidates)} | "
+        f"Duplicates (Skipped): {skipped_count} | "
+        f"Invalid/Failed: {failed_count}\n",
+        flush=True,
+    )
 
     browser_config = get_default_browser_config()
 
     try:
-        async with AsyncWebCrawler(config=browser_config) as shared_crawler:
-            for row_num in range(2, total_rows + 1):
-                if row_num < start_row + 1:
-                    continue
+        if actionable_candidates:
+            async with AsyncWebCrawler(config=browser_config) as shared_crawler:
+                for cand in actionable_candidates:
+                    row_num = cand["row_num"]
+                    url = cand["url"]
+                    date_raw = cand["date_raw"]
+                    theme_val = cand["theme_val"]
+                    topic_val = cand["topic_val"]
+                    subtopic_val = cand["subtopic_val"]
 
-                if limit is not None and processed_count >= limit:
-                    break
+                    # Format date as DD-MM-YYYY string for process_article_service
+                    if isinstance(date_raw, (datetime, date)):
+                        date_val = date_raw.strftime("%d-%m-%Y")
+                    else:
+                        date_val = str(date_raw).strip()
 
-                row_cells = [cell.value for cell in ws[row_num]]
-
-                # Ignore entirely empty trailing rows
-                if not any(c is not None and str(c).strip() != "" for c in row_cells):
-                    continue
-
-                url_raw = row_cells[col_url] if col_url is not None and col_url < len(row_cells) else None
-                date_raw = row_cells[col_date] if col_date is not None and col_date < len(row_cells) else None
-                theme_val = str(row_cells[col_theme]).strip() if col_theme is not None and col_theme < len(row_cells) and row_cells[col_theme] else "General"
-                topic_val = str(row_cells[col_topic]).strip() if col_topic is not None and col_topic < len(row_cells) and row_cells[col_topic] else None
-                subtopic_val = str(row_cells[col_subtopic]).strip() if col_subtopic is not None and col_subtopic < len(row_cells) and row_cells[col_subtopic] else None
-
-                url = str(url_raw).strip() if url_raw is not None else ""
-
-                # Check for link validity
-                if not url or not url.startswith("http"):
-                    failed_count += 1
                     processed_count += 1
-                    cat, reason = "INVALID_LINK", "Link incorrect: URL is missing or not a valid http/https link"
-                    print(f"\n[{processed_count}] Row {row_num}: [FAILED] {reason}", flush=True)
-                    job_details.append({
-                        "row": row_num,
-                        "url": url,
-                        "status": "failed",
-                        "reason": reason
-                    })
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "FAILURE",
-                        "url": url,
-                        "date": str(date_raw) if date_raw else "",
-                        "theme": theme_val,
-                        "topic": topic_val or "",
-                        "article_id": "",
-                        "failure_category": cat,
-                        "failure_reason": reason,
-                        "scrape_sec": "",
-                        "synthesis_sec": "",
-                        "taxonomy_sec": "",
-                        "db_sec": "",
-                        "total_sec": "",
-                        "error_details": f"Raw cell value: {repr(url_raw)}",
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
-                    continue
+                    print(f"\n[{processed_count}] Processing Row {row_num}: {url}", flush=True)
+                    print(f"    Date: {date_val} (from file) | Theme: {theme_val} | Topic: {topic_val} | Subtopic: {subtopic_val}", flush=True)
 
-                # Pre-screen unsupported URL types (e.g. binary media, e-paper viewers)
-                unsupported_reason = check_unsupported_url(url)
-                if unsupported_reason:
-                    failed_count += 1
-                    processed_count += 1
-                    cat, reason = "UNSUPPORTED_URL_TYPE", f"URL cannot be processed: {unsupported_reason}"
-                    print(f"\n[{processed_count}] Row {row_num} ({url}): [FAILED] [{cat}] {reason}", flush=True)
-                    job_details.append({
-                        "row": row_num,
-                        "url": url,
-                        "status": "failed",
-                        "reason": reason
-                    })
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "FAILURE",
-                        "url": url,
-                        "date": str(date_raw) if date_raw else "",
-                        "theme": theme_val,
-                        "topic": topic_val or "",
-                        "article_id": "",
-                        "failure_category": cat,
-                        "failure_reason": reason,
-                        "scrape_sec": "",
-                        "synthesis_sec": "",
-                        "taxonomy_sec": "",
-                        "db_sec": "",
-                        "total_sec": "",
-                        "error_details": unsupported_reason,
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
-                    continue
+                    try:
+                        # Non-blocking image generation: wait_for_image=False avoids blocking crawler/LLM for next row
+                        result = await process_article_service(
+                            ca_created_date=date_val,
+                            theme=theme_val,
+                            article_url=url,
+                            db=db,
+                            theme_topic=topic_val,
+                            theme_subtopic=subtopic_val,
+                            wait_for_image=False,
+                            crawler=shared_crawler,
+                            image_executor=image_executor,
+                        )
+                        if result.get("image_task"):
+                            pending_image_tasks.append(result["image_task"])
 
-                # Check for duplicate article already existing in database
-                url_clean = preprocess_url(url)
-                existing_article = db.query(CurrentAffair).filter(
-                    (CurrentAffair.source == url) | (CurrentAffair.source == url_clean)
-                ).first()
+                        # If theme_topic or theme_subtopic were blank, save classified values back to Excel
+                        updated_excel = False
+                        resolved_topic = result.get("theme_topic") or topic_val or ""
+                        resolved_subtopic = result.get("theme_subtopic") or subtopic_val or ""
 
-                if existing_article:
-                    skipped_count += 1
-                    processed_count += 1
-                    dup_reason = f"Duplicate (id={existing_article.id})"
-                    print(f"\n[{processed_count}] Row {row_num} ({url}): [SKIPPED] {dup_reason}", flush=True)
-                    job_details.append({
-                        "row": row_num,
-                        "url": url,
-                        "reason": dup_reason,
-                        "status": "skipped"
-                    })
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "SKIPPED",
-                        "url": url,
-                        "date": str(date_raw) if date_raw else "",
-                        "theme": theme_val,
-                        "topic": existing_article.topic or topic_val or "",
-                        "article_id": existing_article.id,
-                        "failure_category": "DUPLICATE",
-                        "failure_reason": dup_reason,
-                        "scrape_sec": "",
-                        "synthesis_sec": "",
-                        "taxonomy_sec": "",
-                        "db_sec": "",
-                        "total_sec": "",
-                        "error_details": "",
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
-                    continue
+                        if col_topic is not None and result.get("theme_topic") and (topic_val is None or str(topic_val).strip() == ""):
+                            ws.cell(row=row_num, column=col_topic + 1).value = result["theme_topic"]
+                            updated_excel = True
+                        if col_subtopic is not None and result.get("theme_subtopic") and (subtopic_val is None or str(subtopic_val).strip() == ""):
+                            ws.cell(row=row_num, column=col_subtopic + 1).value = result["theme_subtopic"]
+                            updated_excel = True
 
-                # Check for date presence strictly from file
-                if date_raw is None or str(date_raw).strip() == "":
-                    failed_count += 1
-                    processed_count += 1
-                    cat, reason = "MISSING_DATE", f"Date missing in row {row_num}: ca_created_date must be provided in the file"
-                    print(f"\n[{processed_count}] Row {row_num} ({url}): [FAILED] {reason}", flush=True)
-                    job_details.append({
-                        "row": row_num,
-                        "url": url,
-                        "status": "failed",
-                        "reason": reason
-                    })
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "FAILURE",
-                        "url": url,
-                        "date": "",
-                        "theme": theme_val,
-                        "topic": topic_val or "",
-                        "article_id": "",
-                        "failure_category": cat,
-                        "failure_reason": reason,
-                        "scrape_sec": "",
-                        "synthesis_sec": "",
-                        "taxonomy_sec": "",
-                        "db_sec": "",
-                        "total_sec": "",
-                        "error_details": "ca_created_date cell is empty",
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
-                    continue
+                        if updated_excel:
+                            try:
+                                wb.save(excel_path)
+                                print(f"[EXCEL] Saved classified topic/subtopic to row {row_num} in {os.path.basename(excel_path)}: Topic='{resolved_topic}' | Subtopic='{resolved_subtopic}'", flush=True)
+                            except Exception as save_err:
+                                print(f"[EXCEL] Notice: could not save back to Excel: {save_err}", flush=True)
 
-                # Format date as DD-MM-YYYY string for process_article_service
-                if isinstance(date_raw, (datetime, date)):
-                    date_val = date_raw.strftime("%d-%m-%Y")
-                else:
-                    date_val = str(date_raw).strip()
+                        success_count += 1
+                        print(f"[SUCCESS] Row {row_num} completed -> Article ID: {result['id']} - Topic: {result['topic']} | Theme Topic: {resolved_topic} | Subtopic: {resolved_subtopic}", flush=True)
+                        job_details.append({
+                            "id": result["id"],
+                            "row": row_num,
+                            "url": url,
+                            "status": "success",
+                            "topic": result.get("topic", ""),
+                            "theme_topic": resolved_topic,
+                            "theme_subtopic": resolved_subtopic,
+                        })
+                        timings = result.get("timings", {})
+                        log_writer.writerow({
+                            "row_num": row_num,
+                            "status": "SUCCESS",
+                            "url": url,
+                            "date": date_val,
+                            "theme": theme_val,
+                            "topic": resolved_topic or result.get("topic", ""),
+                            "article_id": result.get("id", ""),
+                            "failure_category": "",
+                            "failure_reason": "",
+                            "scrape_sec": timings.get("scrape", ""),
+                            "synthesis_sec": timings.get("synthesis", ""),
+                            "taxonomy_sec": timings.get("taxonomy", ""),
+                            "db_sec": timings.get("db", ""),
+                            "total_sec": timings.get("total", ""),
+                            "error_details": "",
+                            "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        log_file.flush()
 
-                processed_count += 1
-                print(f"\n[{processed_count}] Processing Row {row_num}: {url}", flush=True)
-                print(f"    Date: {date_val} (from file) | Theme: {theme_val} | Topic: {topic_val} | Subtopic: {subtopic_val}", flush=True)
-
-                try:
-                    # Non-blocking image generation: wait_for_image=False avoids blocking crawler/LLM for next row
-                    result = await process_article_service(
-                        ca_created_date=date_val,
-                        theme=theme_val,
-                        article_url=url,
-                        db=db,
-                        theme_topic=topic_val,
-                        theme_subtopic=subtopic_val,
-                        wait_for_image=False,
-                        crawler=shared_crawler,
-                        image_semaphore=image_semaphore,
-                    )
-                    if result.get("image_task"):
-                        pending_image_tasks.append(result["image_task"])
-
-                    # If theme_topic or theme_subtopic were blank, save classified values back to Excel
-                    updated_excel = False
-                    resolved_topic = result.get("theme_topic") or topic_val or ""
-                    resolved_subtopic = result.get("theme_subtopic") or subtopic_val or ""
-
-                    if col_topic is not None and result.get("theme_topic") and (topic_val is None or str(topic_val).strip() == ""):
-                        ws.cell(row=row_num, column=col_topic + 1).value = result["theme_topic"]
-                        updated_excel = True
-                    if col_subtopic is not None and result.get("theme_subtopic") and (subtopic_val is None or str(subtopic_val).strip() == ""):
-                        ws.cell(row=row_num, column=col_subtopic + 1).value = result["theme_subtopic"]
-                        updated_excel = True
-
-                    if updated_excel:
-                        try:
-                            wb.save(excel_path)
-                            print(f"[EXCEL] Saved classified topic/subtopic to row {row_num} in {os.path.basename(excel_path)}: Topic='{resolved_topic}' | Subtopic='{resolved_subtopic}'", flush=True)
-                        except Exception as save_err:
-                            print(f"[EXCEL] Notice: could not save back to Excel: {save_err}", flush=True)
-
-                    success_count += 1
-                    print(f"[SUCCESS] Row {row_num} completed -> Article ID: {result['id']} - Topic: {result['topic']} | Theme Topic: {resolved_topic} | Subtopic: {resolved_subtopic}", flush=True)
-                    job_details.append({
-                        "id": result["id"],
-                        "row": row_num,
-                        "url": url,
-                        "status": "success",
-                        "topic": result.get("topic", ""),
-                        "theme_topic": resolved_topic,
-                        "theme_subtopic": resolved_subtopic,
-                    })
-                    timings = result.get("timings", {})
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "SUCCESS",
-                        "url": url,
-                        "date": date_val,
-                        "theme": theme_val,
-                        "topic": resolved_topic or result.get("topic", ""),
-                        "article_id": result.get("id", ""),
-                        "failure_category": "",
-                        "failure_reason": "",
-                        "scrape_sec": timings.get("scrape", ""),
-                        "synthesis_sec": timings.get("synthesis", ""),
-                        "taxonomy_sec": timings.get("taxonomy", ""),
-                        "db_sec": timings.get("db", ""),
-                        "total_sec": timings.get("total", ""),
-                        "error_details": "",
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
-
-                except Exception as ex:
-                    failed_count += 1
-                    db.rollback()
-                    cat, reason = classify_failure_reason(ex, url)
-                    print(f"[FAILED] Row {row_num} ({url}): [{cat}] {reason}", flush=True)
-                    job_details.append({
-                        "row": row_num,
-                        "url": url,
-                        "status": "failed",
-                        "reason": reason
-                    })
-                    log_writer.writerow({
-                        "row_num": row_num,
-                        "status": "FAILURE",
-                        "url": url,
-                        "date": date_val,
-                        "theme": theme_val,
-                        "topic": topic_val or "",
-                        "article_id": "",
-                        "failure_category": cat,
-                        "failure_reason": reason,
-                        "scrape_sec": "",
-                        "synthesis_sec": "",
-                        "taxonomy_sec": "",
-                        "db_sec": "",
-                        "total_sec": "",
-                        "error_details": str(ex).replace("\n", " ")[:500],
-                        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    log_file.flush()
+                    except Exception as ex:
+                        failed_count += 1
+                        db.rollback()
+                        cat, reason = classify_failure_reason(ex, url)
+                        print(f"[FAILED] Row {row_num} ({url}): [{cat}] {reason}", flush=True)
+                        job_details.append({
+                            "row": row_num,
+                            "url": url,
+                            "status": "failed",
+                            "reason": reason
+                        })
+                        log_writer.writerow({
+                            "row_num": row_num,
+                            "status": "FAILURE",
+                            "url": url,
+                            "date": date_val,
+                            "theme": theme_val,
+                            "topic": topic_val or "",
+                            "article_id": "",
+                            "failure_category": cat,
+                            "failure_reason": reason,
+                            "scrape_sec": "",
+                            "synthesis_sec": "",
+                            "taxonomy_sec": "",
+                            "db_sec": "",
+                            "total_sec": "",
+                            "error_details": str(ex).replace("\n", " ")[:500],
+                            "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        log_file.flush()
+        else:
+            print("[PRE-SCREEN] All rows skipped or invalid. Skipping web crawler execution.", flush=True)
 
             # Await any concurrent image generation tasks before completing the batch job
             if pending_image_tasks:
@@ -438,6 +460,7 @@ async def process_excel_file(
                         item["image_error"] = rec.error
 
     finally:
+        image_executor.shutdown(wait=False)
         # Update bulk_job in database
         try:
             bulk_job.status = "completed" if failed_count == 0 else "completed_with_errors"

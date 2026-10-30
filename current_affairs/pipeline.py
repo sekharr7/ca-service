@@ -87,10 +87,10 @@ async def process_article_service(
             f"Halting pipeline: no synthetic hallucination or image generation will be performed."
         )
 
-    # 2. Synthesize UPSC educational notes
+    # 2. Synthesize UPSC educational notes (non-blocking thread execution to prevent event-loop starvation)
     system_prompt = build_system_prompt()
     t_llm = time.time()
-    generated_content = generate_content(article_text, system_prompt)
+    generated_content = await asyncio.to_thread(generate_content, article_text, system_prompt)
     llm_duration = round(time.time() - t_llm, 1)
 
     if not generated_content:
@@ -114,7 +114,8 @@ async def process_article_service(
     t_tax = time.time()
     if not theme_topic or not theme_subtopic or str(theme_topic).strip() == "" or str(theme_subtopic).strip() == "":
         print(f"[TAXONOMY] Classifying missing topic/subtopic against mtr_topics/mtr_subtopics using gpt-6-luna...", flush=True)
-        detected_topic, detected_subtopic = classify_topic_subtopic(
+        detected_topic, detected_subtopic = await asyncio.to_thread(
+            classify_topic_subtopic,
             db=db,
             theme=theme,
             title=title,
@@ -204,16 +205,19 @@ async def process_article_service(
         )
     else:
         print(f"[IMAGE] Enqueuing background image task for article {ca_entry.id}...", flush=True)
-        if image_semaphore is not None:
+        if image_executor is not None:
+            # Submits to dedicated worker pool immediately (starts processing article 1 immediately, bounded by pool concurrency)
+            print(f"[IMAGE] Dispatched background image task for article {ca_entry.id} immediately to worker pool", flush=True)
+            cf_future = image_executor.submit(generate_and_save_image, ca_entry.id, title, subtitle)
+            image_task = asyncio.wrap_future(cf_future)
+            await asyncio.sleep(0)
+        elif image_semaphore is not None:
             async def _generate_throttled():
                 async with image_semaphore:
                     return await asyncio.to_thread(generate_and_save_image, ca_entry.id, title, subtitle)
 
             image_task = asyncio.create_task(_generate_throttled(), name=f"img_task_{ca_entry.id}")
-        elif image_executor is not None:
-            # Submits to thread pool if executor provided
-            cf_future = image_executor.submit(generate_and_save_image, ca_entry.id, title, subtitle)
-            image_task = asyncio.wrap_future(cf_future)
+            await asyncio.sleep(0)
         else:
             async def _generate_throttled_default():
                 sem = get_default_image_semaphore()
@@ -221,6 +225,7 @@ async def process_article_service(
                     return await asyncio.to_thread(generate_and_save_image, ca_entry.id, title, subtitle)
 
             image_task = asyncio.create_task(_generate_throttled_default(), name=f"img_task_{ca_entry.id}")
+            await asyncio.sleep(0)
 
     total_article_duration = round(time.time() - t_row_start, 2)
     print(

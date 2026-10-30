@@ -47,6 +47,7 @@ DUMMY_CONTENT_INDICATORS = [
     "dummy text",
     "placeholder",
     "add description here",
+    "description in 15-20 words",
     "event not identifiable",
     "event not identified",
     "event identification pending",
