@@ -11,7 +11,7 @@ from crawl4ai import AsyncWebCrawler
 from current_affairs.crawler import fetch_article, preprocess_url, _is_blocked_response, check_unsupported_url
 from current_affairs.synthesizer import (
     build_system_prompt,
-    generate_content,
+    generate_content_with_usage,
     clean_and_format_markdown,
     split_markdown_sections,
 )
@@ -43,6 +43,7 @@ async def process_article_service(
     crawler: AsyncWebCrawler | None = None,
     image_executor: ThreadPoolExecutor | None = None,
     image_semaphore: asyncio.Semaphore | None = None,
+    fact_check: bool = False,
 ) -> dict:
     """
     Process a single article:
@@ -88,9 +89,9 @@ async def process_article_service(
         )
 
     # 2. Synthesize UPSC educational notes (non-blocking thread execution to prevent event-loop starvation)
-    system_prompt = build_system_prompt()
+    system_prompt = build_system_prompt(fact_check=fact_check)
     t_llm = time.time()
-    generated_content = await asyncio.to_thread(generate_content, article_text, system_prompt)
+    generated_content, llm_usage = await asyncio.to_thread(generate_content_with_usage, article_text, system_prompt, fact_check)
     llm_duration = round(time.time() - t_llm, 1)
 
     if not generated_content:
@@ -98,7 +99,6 @@ async def process_article_service(
 
     clean_content = clean_and_format_markdown(generated_content)
     title, subtitle, rest_content, keywords = split_markdown_sections(clean_content)
-    print(f"Keywords: {keywords}", flush=True)
 
     # Validate extracted title and content to prevent error/dummy pages from entering the DB or triggering image generation
     if not title or len(title.strip()) < 10 or is_error_page_title(title):
@@ -204,10 +204,8 @@ async def process_article_service(
             subtitle,
         )
     else:
-        print(f"[IMAGE] Enqueuing background image task for article {ca_entry.id}...", flush=True)
         if image_executor is not None:
             # Submits to dedicated worker pool immediately (starts processing article 1 immediately, bounded by pool concurrency)
-            print(f"[IMAGE] Dispatched background image task for article {ca_entry.id} immediately to worker pool", flush=True)
             cf_future = image_executor.submit(generate_and_save_image, ca_entry.id, title, subtitle)
             image_task = asyncio.wrap_future(cf_future)
             await asyncio.sleep(0)
@@ -242,6 +240,7 @@ async def process_article_service(
         "markdown": clean_content,
         "images": [image_url],
         "image_task": image_task,
+        "usage": llm_usage,
         "timings": {
             "scrape": scrape_duration,
             "synthesis": llm_duration,

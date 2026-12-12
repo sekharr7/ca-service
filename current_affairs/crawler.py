@@ -67,6 +67,13 @@ def preprocess_url(url: str) -> str:
         if prid:
             return f"https://pib.gov.in/PressReleasePage.aspx?PRID={prid}"
 
+    # Canonicalize Indian Express /lite/ and /lite paths to standard article URL
+    if "indianexpress.com" in parts.netloc.lower():
+        if parts.path.endswith("/lite"):
+            parts = parts._replace(path=parts.path[:-5])
+        elif parts.path.endswith("/lite/"):
+            parts = parts._replace(path=parts.path[:-6])
+
     tracking_params = {
         "ref", "term", "fbclid", "gclid", "msclkid", "twclid", "yclid",
         "spjobid", "spmailingid", "spuserid", "cmpid", "source", "campaign",

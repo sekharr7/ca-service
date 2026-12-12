@@ -4,6 +4,50 @@ This document tracks all architecture updates, performance optimizations, bug fi
 
 ---
 
+## [2026-11-09]
+
+### 1. Indian Express `/lite` URL Canonicalization
+- **Component**: `current_affairs/crawler.py`
+- **Details**:
+  - Identified scraping failure on Indian Express article containing trailing `/lite/` or `/lite` in the URL path.
+  - The `/lite` AMP-lite page variant serves stripped skeleton markup that yielded only 153 characters of body text, triggering the `< 300` characters fail-closed guard.
+  - Updated `preprocess_url()` in `crawler.py` to automatically canonicalize `indianexpress.com` paths by stripping `/lite` and `/lite/` to point to the full desktop/mobile article path.
+  - Extracted 3,580 full body characters and successfully processed Row 6.
+
+### 2. Streamline Terminal Logging & Summary Output
+- **Components**: `ca_local_main.py`, `current_affairs/pipeline.py`, `current_affairs/excel_processor.py`
+- **Details**:
+  - Suppressed verbose startup noise (`[CLI] Launching...`, `[EXCEL] Loaded...`, `[LOG] Writing...`, `[JOB] Registered...`).
+  - Suppressed repetitive per-article worker logs (`[PARALLEL] Processing...`, `Keywords: ...`, `[IMAGE] Dispatched...`).
+  - Consolidated duplicate metrics summary blocks (`[IMAGE GENERATION METRICS SUMMARY]` + `[BATCH COMPLETED]`) into a single, clean completion banner reporting Job ID, evaluated/success/skipped/failed counts, image stats, and log path.
+
+---
+
+## [2026-11-06]
+
+### 1. Dual-Article Parallel Execution (Concurrency = 2)
+- **Component**: `current_affairs/excel_processor.py`
+- **Details**:
+  - Implemented 2-article parallel execution (`asyncio.Semaphore(2)`) across scraping, LLM synthesis, and database commits.
+  - Provided thread-safe isolated SQLAlchemy database sessions (`get_db_session()`) per concurrent worker to eliminate connection/session collisions.
+  - Added async locking mechanisms (`excel_lock`, `log_lock`, `stats_lock`) to synchronize Excel cell updates, CSV status logging, and telemetry tracking.
+  - Verified batch run on `ca_lists.xlsx`: 8 actionable articles processed in parallel (IDs `10434`–`10441`) with 100% success rate and 8/8 background images generated and uploaded.
+
+---
+
+## [2026-10-31]
+
+### 1. Database Synchronization & Batch Verification
+- **Component**: `load_to_pilot_db.py`, `current_affairs/excel_processor.py`
+- **Details**:
+  - Successfully processed a batch of 13 new articles (IDs `10373` through `10385`) end-to-end with zero failures.
+  - Verified upfront pre-screening pass: evaluated 13 actionable links and bypassed subsequent runs on 13 duplicates in 1.1s.
+  - Verified concurrent immediate image worker pool: all 13 infographics generated and uploaded to Azure Blob storage (`https://yookicaimages.blob.core.windows.net/thumbnail/{id}.jpg`).
+  - Promoted all 13 articles (`10373`–`10385`) to `pilot_db` across all four tables (`mtr_current_affairs_edk`, `mtr_ca_highlights_edk`, `mtr_ca_images_edk`, `mtr_ca_kword_edk`).
+  - Fixed telemetry log scoping bug in `excel_processor.py` ensuring metrics and image log paths export reliably.
+
+---
+
 ## [2026-10-30]
 
 ### 1. Upfront Link Pre-Screening & Single-Query Deduplication

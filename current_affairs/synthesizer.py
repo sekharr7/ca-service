@@ -1,4 +1,5 @@
 import re
+import threading
 import time
 from typing import Tuple
 from openai import AzureOpenAI, OpenAI
@@ -7,6 +8,7 @@ from current_affairs.config import (
     SYNTHESIS_PRIMARY_PROVIDER,
     AZURE_SYNTHESIS_MODEL,
     CA_GEN_AZURE_OPENAI_API_KEY,
+    CA_GEN_AZURE_OPENAI_API_VERSION,
     CA_GEN_AZURE_OPENAI_ENDPOINT,
     AZURE_OPENAI_API_VERSION,
     PRIMARY_SYNTHESIS_MODEL,
@@ -20,8 +22,14 @@ from current_affairs.config import (
 )
 
 
-def build_system_prompt() -> str:
-    return """
+def build_system_prompt(fact_check: bool = False) -> str:
+    fact_check_section = ""
+    if fact_check:
+        fact_check_section = """
+##### Fact Check & Balanced Perspective  
+[Provide concise bullet points offering a subtle, objective, non-partisan fact-check and broader empirical context. Specifically verify whether the article relies on selective framing, omits historical precedents (e.g., similar actions by previous governments or earlier commissions), or cites outdated statistics (e.g., 2010–11 figures) without noting recent official data. Contrast claims against verified historical records and latest official data, highlighting **key figures, years, and benchmarks in bold**, and include clickable markdown source links `[Source Name](url)` where verified URLs are available. If no URLs are available, omit hyperlinks naturally and end with a brief note like: *"For more clarity, refer to the relevant official records, parliamentary proceedings, or statutory documents."* NEVER mention "supplied material", "provided context", or missing links. Do NOT use numeric footnote brackets like `[1]` or `[2][4]`.]  """
+
+    return f"""
 You are an advanced content generator creating markdown material for UPSC aspirants, specifically tailored for database storage and frontend markdown rendering. Your outputs will be referenced by serious exam candidates, so maintain a formal, informative, and concise tone throughout, as if writing official coaching notes or GS exam preparation material. 
 
 Use Bold, underline and Italics as appropriate to highlight important areas (most important don't skip this)
@@ -42,9 +50,9 @@ All outputs must strictly and exclusively be in English. Under NO circumstances 
 ##### Historical Context & Relevant Data  
 [Provide bullet points on constitutional context, committee reports, historical background, statutory provisions, or key statistics]  
 ##### Analysis & Implications  
-[Substantive paragraphs analyzing the issue, structural bottlenecks, economic or legal dimensions, and broad policy consequences]  
+[Use concise, well-structured bullet points for easy reading and quick grasping; analyze the issue, structural bottlenecks, economic or legal dimensions, and broad policy consequences, with **keywords, key figures, statistics, and dates highlighted in bold**]  
 ##### Way Forward  
-[Balanced, actionable suggestions or reform measures in bullet points]  
+[Balanced, actionable suggestions or reform measures in bullet points]  {fact_check_section}
 ##### Keywords: [Comma-separated relevant keywords, 3 to 7 high-value terms for UPSC answer writing]
 ---
 
@@ -53,16 +61,145 @@ All outputs must strictly and exclusively be in English. Under NO circumstances 
 2. Ground all points in credible factual context (constitutional articles, ministries, statutory bodies, judicial verdicts).
 3. Do not include introductory or concluding conversational filler.
 4. Output strict level-5 markdown headers (#####).
-5. Highlight critical phrases using bold or italics.
+5. Highlight critical phrases, keywords, and important figures/statistics/dates using **bold** (and italics/underline as appropriate) so key facts stand out clearly.
+6. NEVER include numeric footnote or citation brackets like `[1]`, `[2]`, `[1, 2]`, or `[2][4]` anywhere in any section. Use plain text or inline `[Source Name](url)` markdown links instead.
+7. Include each section heading ONCE in the exact template order, and NEVER output an empty heading (such as a trailing `##### Way Forward`) without content.
 """.strip()
 
 
-def generate_content(article_text: str, system_prompt: str) -> str:
+_FACT_CHECK_LOCK = threading.Lock()
+
+
+def _empty_usage() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
+
+
+def _extract_responses_usage(resp) -> dict:
+    u = getattr(resp, "usage", None)
+    if not u:
+        return _empty_usage()
+    in_tok = getattr(u, "input_tokens", 0) or 0
+    out_tok = getattr(u, "output_tokens", 0) or 0
+    details = getattr(u, "output_tokens_details", None)
+    reas_tok = getattr(details, "reasoning_tokens", 0) or 0 if details else 0
+    tot_tok = getattr(u, "total_tokens", 0) or (in_tok + out_tok)
+    return {
+        "input_tokens": int(in_tok),
+        "output_tokens": int(out_tok),
+        "reasoning_tokens": int(reas_tok),
+        "total_tokens": int(tot_tok),
+    }
+
+
+def _extract_chat_usage(resp) -> dict:
+    u = getattr(resp, "usage", None)
+    if not u:
+        return _empty_usage()
+    in_tok = getattr(u, "prompt_tokens", 0) or 0
+    out_tok = getattr(u, "completion_tokens", 0) or 0
+    details = getattr(u, "completion_tokens_details", None)
+    reas_tok = getattr(details, "reasoning_tokens", 0) or 0 if details else 0
+    tot_tok = getattr(u, "total_tokens", 0) or (in_tok + out_tok)
+    return {
+        "input_tokens": int(in_tok),
+        "output_tokens": int(out_tok),
+        "reasoning_tokens": int(reas_tok),
+        "total_tokens": int(tot_tok),
+    }
+
+
+def _merge_usage(a: dict, b: dict) -> dict:
+    return {
+        "input_tokens": a.get("input_tokens", 0) + b.get("input_tokens", 0),
+        "output_tokens": a.get("output_tokens", 0) + b.get("output_tokens", 0),
+        "reasoning_tokens": a.get("reasoning_tokens", 0) + b.get("reasoning_tokens", 0),
+        "total_tokens": a.get("total_tokens", 0) + b.get("total_tokens", 0),
+    }
+
+
+def run_fact_check(article_text: str) -> tuple[str, dict]:
     """
-    Generate structured educational UPSC notes.
+    Use Azure OpenAI Responses API with native web_search to verify claims,
+    check for outdated statistics or selective framing, and gather historical precedents
+    and official source URLs. Serialized via _FACT_CHECK_LOCK to avoid TPM 429 bursts.
+    Returns (findings_text, usage_dict).
+    """
+    if not (CA_GEN_AZURE_OPENAI_API_KEY and CA_GEN_AZURE_OPENAI_ENDPOINT):
+        return "", _empty_usage()
+
+    t_fc = time.time()
+    api_ver = CA_GEN_AZURE_OPENAI_API_VERSION or "2025-04-01-preview"
+    # Responses API requires >= 2025-03-01-preview
+    if api_ver < "2025-03-01-preview":
+        api_ver = "2025-04-01-preview"
+
+    try:
+        client = AzureOpenAI(
+            api_key=CA_GEN_AZURE_OPENAI_API_KEY,
+            azure_endpoint=CA_GEN_AZURE_OPENAI_ENDPOINT,
+            api_version=api_ver,
+            timeout=LLM_TIMEOUT,
+            max_retries=DEFAULT_MAX_RETRIES,
+        )
+        fc_prompt = f"""
+Analyze the following news article objectively as a fact-checker for UPSC civil services preparation.
+
+Your task:
+1. Identify any claims, statistics, or framing that may be selective, sensationalized, or rely on outdated data (e.g., citing 2010–11 or older figures without mentioning latest official data).
+2. Search official and credible historical sources (PIB, PRS India, RBI, NITI Aayog, Census, parliamentary records, Supreme Court judgments, etc.) for:
+   - Historical precedents (e.g., how previous governments or earlier commissions handled similar bills, policies, or issues).
+   - Latest verified official data, timelines, and comparative figures.
+3. Return a concise bulleted summary (3-5 points max, under 400 words) with exact numbers/years and clickable markdown source links `[Source Name](url)` for the verified URLs you found.
+4. Maintain a neutral, non-partisan, evidence-based tone. Do not invent URLs. Do NOT include numeric citation markers like `[1]`, `[2]`, or `[1, 2]`.
+
+ARTICLE TEXT:
+{article_text[:4000]}
+""".strip()
+
+        with _FACT_CHECK_LOCK:
+            resp = client.responses.create(
+                model=AZURE_SYNTHESIS_MODEL,
+                tools=[{"type": "web_search"}],
+                max_tool_calls=2,
+                max_output_tokens=4000,
+                input=fc_prompt,
+            )
+        output_text = getattr(resp, "output_text", "") or ""
+        usage = _extract_responses_usage(resp)
+        duration = round(time.time() - t_fc, 1)
+        print(
+            f"[FACT-CHECK] Live web search completed via {AZURE_SYNTHESIS_MODEL} in {duration}s "
+            f"({len(output_text)} chars | tokens in={usage['input_tokens']}, out={usage['output_tokens']}, reas={usage['reasoning_tokens']})",
+            flush=True,
+        )
+        return output_text.strip(), usage
+    except Exception as fc_err:
+        duration = round(time.time() - t_fc, 1)
+        print(f"[FACT-CHECK] Web search failed after {duration}s ({fc_err}); proceeding without external search context.", flush=True)
+        return "", _empty_usage()
+
+
+def generate_content_with_usage(article_text: str, system_prompt: str, fact_check: bool = False) -> tuple[str, dict]:
+    """
+    Generate structured educational UPSC notes and return (content, token_usage_dict).
     Defaults to Azure OpenAI (gpt-6-luna) as primary, with Perplexity (sonar-pro/sonar-reasoning) as fallback.
+    When fact_check=True, performs a live web search fact-check via Responses API first.
     """
     t_llm = time.time()
+    total_usage = _empty_usage()
+    fact_check_context = ""
+    if fact_check:
+        fc_findings, fc_usage = run_fact_check(article_text)
+        total_usage = _merge_usage(total_usage, fc_usage)
+        if fc_findings:
+            fact_check_context = f"""
+
+VERIFIED FACT-CHECK & HISTORICAL CONTEXT (from live web search):
+{fc_findings}
+
+Use these verified facts, historical precedents, recent official data, and source URLs in the '##### Fact Check & Balanced Perspective' section (subtle, objective UPSC tone with clickable [Source](url) links). Do not fabricate any URLs not present above, and NEVER output numeric citation brackets like [1] or [2]. Never refer to "supplied material" or missing links; if a point has no URL, simply omit the link or suggest referring to relevant official records.
+"""
+
     messages = [
         {"role": "system", "content": system_prompt},
         {
@@ -70,7 +207,7 @@ def generate_content(article_text: str, system_prompt: str) -> str:
             "content": f"""
 ARTICLE TO ANALYZE:
 {article_text}
-
+{fact_check_context}
 Generate comprehensive educational content following the exact template structure provided above. Use your knowledge base to add historical context, relevant data, and background information that enhances the educational value for UPSC aspirants.
 """
         }
@@ -92,9 +229,15 @@ Generate comprehensive educational content following the exact template structur
                 max_completion_tokens=LLM_MAX_TOKENS,
             )
             if resp.choices and resp.choices[0].message.content:
+                syn_usage = _extract_chat_usage(resp)
+                total_usage = _merge_usage(total_usage, syn_usage)
                 duration = round(time.time() - t_llm, 1)
-                print(f"[LLM] UPSC notes generated via Azure OpenAI ({AZURE_SYNTHESIS_MODEL}) in {duration}s", flush=True)
-                return resp.choices[0].message.content
+                print(
+                    f"[LLM] UPSC notes generated via Azure OpenAI ({AZURE_SYNTHESIS_MODEL}) in {duration}s "
+                    f"(tokens in={total_usage['input_tokens']}, out={total_usage['output_tokens']}, reas={total_usage['reasoning_tokens']})",
+                    flush=True,
+                )
+                return resp.choices[0].message.content, total_usage
         except Exception as azure_err:
             print(f"[LLM] Azure OpenAI ({AZURE_SYNTHESIS_MODEL}) failed ({azure_err}) after {round(time.time() - t_llm, 1)}s, falling back to Perplexity...", flush=True)
 
@@ -114,9 +257,10 @@ Generate comprehensive educational content following the exact template structur
             max_tokens=LLM_MAX_TOKENS,
         )
         if response.choices and response.choices[0].message.content:
+            total_usage = _merge_usage(total_usage, _extract_chat_usage(response))
             duration = round(time.time() - t_llm, 1)
             print(f"[LLM] UPSC notes generated with Perplexity ({PRIMARY_SYNTHESIS_MODEL}) in {duration}s", flush=True)
-            return response.choices[0].message.content
+            return response.choices[0].message.content, total_usage
     except Exception as e1:
         print(f"[LLM] Perplexity ({PRIMARY_SYNTHESIS_MODEL}) failed ({e1}) after {round(time.time() - t_llm, 1)}s, trying {FALLBACK_SYNTHESIS_MODEL}...", flush=True)
 
@@ -128,13 +272,20 @@ Generate comprehensive educational content following the exact template structur
             max_tokens=LLM_MAX_TOKENS,
         )
         if response.choices and response.choices[0].message.content:
+            total_usage = _merge_usage(total_usage, _extract_chat_usage(response))
             duration = round(time.time() - t_llm, 1)
             print(f"[LLM] UPSC notes generated with Perplexity ({FALLBACK_SYNTHESIS_MODEL}) in {duration}s", flush=True)
-            return response.choices[0].message.content
+            return response.choices[0].message.content, total_usage
     except Exception as e2:
         raise ValueError(f"Synthesis failed across all providers: Azure ({AZURE_SYNTHESIS_MODEL}) and Perplexity ({FALLBACK_SYNTHESIS_MODEL}: {e2})")
 
-    return ""
+    return "", total_usage
+
+
+def generate_content(article_text: str, system_prompt: str, fact_check: bool = False) -> str:
+    """Backward-compatible wrapper returning only the generated markdown string."""
+    content, _ = generate_content_with_usage(article_text, system_prompt, fact_check=fact_check)
+    return content
 
 
 def generate_content_from_restricted_url(url: str, headline: str = "", system_prompt: str = "") -> str:
@@ -189,13 +340,30 @@ Cover the essential facts, national/international implications, background conte
 
 
 def clean_and_format_markdown(raw_content: str) -> str:
-    """Clean and format the generated markdown content."""
+    """Clean and format the generated markdown content while preserving valid [label](url) links."""
     content = re.sub(r'```markdown\n?', '', raw_content)
     content = re.sub(r'\n?```', '', content)
     content = content.replace("'", "'")
     content = re.sub(r'^#{1,6}\s*', '##### ', content, flags=re.MULTILINE)
+
+    # Protect valid markdown links [label](https://...) before cleaning bare URLs
+    protected_links = []
+    def _protect_link(match):
+        protected_links.append(match.group(0))
+        return f"__MD_LINK_{len(protected_links) - 1}__"
+
+    content = re.sub(r'\[([^\]]+)\]\((https?://[^\s)]+)\)', _protect_link, content)
+
+    # Strip bare/unlinked URLs, malformed [label]( without URL, and numeric footnote brackets like [1], [1, 2], [2][4][6]
     content = re.sub(r'https?://\S+', '', content)
-    content = re.sub(r'\[(.*?)\]\([^)]*\)', r'\1', content)
+    content = re.sub(r'\[([^\]]+)\]\((?!https?://)', r'\1 ', content)
+    content = re.sub(r'(?:\[\d+(?:\s*,\s*\d+)*\])+', '', content)
+
+    # Restore protected markdown links
+    for idx, link_md in enumerate(protected_links):
+        content = content.replace(f"__MD_LINK_{idx}__", link_md)
+
+    content = re.sub(r' +([.,;:])', r'\1', content)
     content = re.sub(r'\n\s*\n\s*\n', '\n\n', content)
     return content.strip()
 
@@ -237,7 +405,7 @@ def split_markdown_sections(md: str) -> Tuple[str, str, str, str]:
 
     # Find the start of the first major content section
     section_split = re.search(
-        r'(?i)(^#####\s+(?:Key Takeaways|Takeaways|Historical Context|Analysis|Way Forward|Highlights|Overview).*$)',
+        r'(?i)(^#####\s+(?:Key Takeaways|Takeaways|Historical Context|Analysis|Way Forward|Fact Check|Highlights|Overview).*$)',
         cleaned_md,
         flags=re.MULTILINE
     )
@@ -285,7 +453,7 @@ def split_markdown_sections(md: str) -> Tuple[str, str, str, str]:
                 break
             # If line is too short, keep searching preamble lines
 
-    if subtitle.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward')):
+    if subtitle.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward', 'fact check')):
         subtitle = ""
 
     # If subtitle is still empty or too short, search remaining preamble lines or fallback to first takeaway in body
@@ -294,7 +462,7 @@ def split_markdown_sections(md: str) -> Tuple[str, str, str, str]:
             cand = re.sub(r'^#####\s*', '', line).strip()
             cand = label_prefix_pattern.sub('', cand).strip()
             cand = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', cand).strip()
-            if cand and cand != title and len(cand) >= 20 and not cand.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward', '<span')):
+            if cand and cand != title and len(cand) >= 20 and not cand.lower().startswith(('key takeaway', 'historical context', 'analysis', 'way forward', 'fact check', '<span')):
                 subtitle = cand
                 break
 
@@ -308,6 +476,11 @@ def split_markdown_sections(md: str) -> Tuple[str, str, str, str]:
 
     title = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', title).strip()
     subtitle = re.sub(r'^[\[\*\_]+|[\]\*\_]+$', '', subtitle).strip()
+
+    if body:
+        # Remove any empty section headings (e.g., a trailing '##### Way Forward' with no content)
+        body = re.sub(r'^#####\s+[^\n]+\n+(?=#####\s+)', '', body, flags=re.MULTILINE).strip()
+        body = re.sub(r'(?:^|\n+)#####\s+[^\n]+\s*$', '', body).strip()
 
     rest_parts = []
     if span_tag:

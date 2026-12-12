@@ -108,11 +108,12 @@ flowchart TD
 ## 3. Subsystem Breakdown
 
 ### 1. Ingestion & Pre-Screening (`excel_processor.py`, `ca_local_main.py`)
-- **Excel Ingestion**: Loads `.xlsx` spreadsheets, dynamically maps columns (`article_url`, `theme`, `topic`, `subtopic`, `date`), and creates a unique tracking job in `mtr_ca_bulk_jobs`.
+- **Excel Ingestion**: Loads `.xlsx` spreadsheets, dynamically maps columns (`article_url`, `theme`, `topic`, `subtopic`, `date`, and optional `fact_check`), and creates a unique tracking job in `mtr_ca_bulk_jobs`.
 - **Upfront Pre-Screening Pass**: Inspects all rows in memory before starting the browser or allocating crawler resources:
   - Validates URL syntax, catches missing dates, and filters unsupported links (e-paper viewers, binary media, PDFs, audio streams).
   - Performs a **single batched SQL query** (`WHERE source IN (...)`) against `mntor_dev.mtr_current_affairs_edk` to identify all duplicate articles in ~10ms.
   - If all rows are duplicates or invalid, the pipeline marks and logs them immediately and exits in **< 2s**, completely skipping headless browser launch.
+- **Dual-Article Parallel Execution (`Concurrency = 2`)**: Processes actionable articles 2 at a time via `asyncio.Semaphore(2)` with isolated per-article SQLAlchemy sessions and async locks (`excel_lock`, `log_lock`, `stats_lock`) for safe concurrent DB commits, Excel updates, and CSV logging.
 - **Selective Crawler Startup**: Launches `AsyncWebCrawler` (Chromium) only when at least one actionable, unextracted article exists.
 
 ### 2. Web Crawling & Universal Sanitization (`crawler.py`)
@@ -123,6 +124,7 @@ flowchart TD
 - **Generic Headless Chromium (`Crawl4AI`)**:
   - Used for standard news sites (LiveMint, Indian Express, BBC, IDSA, DownToEarth, etc.).
   - Employs anti-bot bypass parameters, BM25 content filtering, dynamic scrolling, and overlay removal.
+  - Automatically canonicalizes Indian Express `/lite` and `/lite/` URLs to full article pages during `preprocess_url()`.
 - **Universal Text Sanitizer (`clean_scraped_text`)**:
   - Strips AI auto-translation banners (Devanagari/English notices, e.g. Indian Express translation widgets).
   - Removes publisher app download promotions, newsletter prompts, and social media links.
@@ -135,18 +137,19 @@ flowchart TD
   - Rejects any crawl with `< 300` characters or verified block indicators.
   - Guarantees **no synthetic hallucinations or images are ever generated for missing/blocked content**.
 
-### 3. Synthesis & Markdown Parsing (`synthesizer.py`)
-- **Dual-Provider Architecture**:
+### 3. Synthesis, Fact-Checking & Markdown Parsing (`synthesizer.py`)
+- **Primary Synthesis & Live Web Fact-Check**:
   - **Primary**: Azure OpenAI **`gpt-6-luna`** for consistent, fast synthesis.
-  - **Fallback**: Perplexity AI **`sonar-pro`** (with automatic fallback to `sonar-reasoning`).
+  - **Live Fact-Check (`fact_check=Yes`)**: When enabled per row in `ca_lists.xlsx`, runs a serialized (`_FACT_CHECK_LOCK`) Azure OpenAI Responses API (`2025-04-01-preview`) call with native `web_search` (`max_tool_calls=2`, `max_output_tokens=4000`) to verify claims, detect outdated statistics or selective framing, and gather historical precedents and verified source URLs.
 - **Non-Blocking Thread Execution**:
-  - Offloaded via `asyncio.to_thread(generate_content, ...)` so synchronous LLM network calls do not block the Python asyncio event loop or starve concurrent background image tasks.
+  - Offloaded via `asyncio.to_thread(generate_content_with_usage, ...)` so synchronous LLM network calls do not block the Python asyncio event loop or starve concurrent background image tasks, while capturing exact `input_tokens`, `output_tokens`, `reasoning_tokens`, and `total_tokens`.
 - **Critical Language Constraint**:
   - Enforces `CRITICAL LANGUAGE CONSTRAINT: All generated outputs must strictly and exclusively be in English.` in the system prompt. Even if source text contains vernacular snippets, output notes are 100% English.
-- **Strict UPSC Formatting**:
+- **Strict UPSC Formatting & Sanitization**:
   - Generates level-5 markdown headers (`#####`).
   - Standardized GS paper tag: `<span class="evaluation-result-card-but">GS II (Governance), GS III (Economy)</span>`.
-  - Structured sections: *Key Takeaways*, *Historical Context & Relevant Data*, *Analysis & Implications*, *Way Forward*, and *Keywords*.
+  - Structured sections: *Key Takeaways*, *Historical Context & Relevant Data*, *Analysis & Implications* (bulleted with bolded keywords/figures), *Way Forward*, optional *Fact Check & Balanced Perspective* (with clickable `[Source Name](url)` links), and *Keywords*.
+  - Strips numeric footnote brackets (`[1]`, `[2][4]`), bare unlinked URLs, and any trailing/empty section headings.
 - **Resilient Markdown Section Splitter**:
   - Isolates Title, Subtitle (15–20 word summary), Highlights, and Keywords cleanly regardless of markdown header styling.
   - Skips bare section label headers (e.g., `##### Description`) and extracts subsequent description text directly with bullet-point fallback.
@@ -166,7 +169,7 @@ flowchart TD
 - **Detailed Sub-Step Telemetry**: Logs granular timing (AI generation, local JPEG optimization, Azure Blob Storage upload) and exports CSV/JSON metrics (`image_generation_log_*.csv`, `image_metrics_latest.json`).
 
 ### 6. Relational Persistence & Promotion (`database.py`, `load_to_pilot_db.py`)
-- **Granular Timing Audit Logging**: Emits real-time link-by-link execution details to `logs/ca_status_log_<timestamp>.csv` (mirrored to `ca_status_log_latest.csv`) including individual step timing columns: `scrape_sec`, `synthesis_sec`, `taxonomy_sec`, `db_sec`, and `total_sec`.
+- **Granular Timing & Token Audit Logging**: Emits real-time link-by-link execution details to `logs/ca_status_log_<timestamp>.csv` (mirrored to `ca_status_log_latest.csv`) including step timings (`scrape_sec`, `synthesis_sec`, `taxonomy_sec`, `db_sec`, `total_sec`) and token usage (`input_tokens`, `output_tokens`, `reasoning_tokens`, `total_tokens`).
 - **Multi-Stage Promotion**: `load_to_pilot_db.py` audits `mntor_dev` with regex checks to ensure 0 corrupted/dummy records exist before promoting rows into `pilot_db` / `prod`, strictly preserving exact primary key IDs across all 4 tables.
 
 ---

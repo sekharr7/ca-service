@@ -36,7 +36,6 @@ from pathlib import Path
 def main():
     script_dir = Path(__file__).resolve().parent
     target_file = script_dir / "ca_lists.xlsx"
-    print(f"[CLI] Launching Current Affairs pipeline on: {target_file}", flush=True)
     asyncio.run(process_excel_file(str(target_file)))
 
 

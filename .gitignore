@@ -25,6 +25,7 @@ logs/
 .DS_Store
 .vscode/
 .idea/
+~$*
 
 # Local reference & scratch files
 reference/
