@@ -30,4 +30,7 @@ logs/
 # Local reference & scratch files
 reference/
 test_toi_fallback.py
+backup_20261106/
+ca_lists.xlsx
+change_history.md
 
